@@ -1,0 +1,16 @@
+# Python / build
+__pycache__/
+*.pyc
+.venv/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Local config & secrets (never commit)
+.env
+.env*
+!.env.example
+
+# video2code working files
+.v2c/
+out/
