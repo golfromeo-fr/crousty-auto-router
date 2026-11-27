@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end smoke test against a running gateway (./start.sh in another terminal).
 #   ./smoke.sh [model]
-# Sends a real ZCode-shaped request (tool_choice + adaptive thinking, which `auto`
-# rejects on its own) and expects a streamed reply.
+# Sends a real request on each of the three API styles the gateway speaks, carrying
+# what `auto` rejects (tool_choice, a thinking budget), and expects a streamed reply.
+# The x-crousty-adjusted / x-crousty-healed lines it prints name what the gateway changed.
 # The key only matters when the gateway forwards the harness key (no CROUSTY_API_KEY
 # in .env); then export it: CROUSTY_API_KEY=sk-sp-... ./smoke.sh
 set -euo pipefail
@@ -14,11 +15,26 @@ MODEL=${1:-auto}
 [ -n "${CROUSTY_API_KEY:-}" ] || { echo "set CROUSTY_API_KEY (in .env or the environment) when the gateway forwards the harness key"; exit 1; }
 KEY=$CROUSTY_API_KEY
 
+HEADERS=$(mktemp) && REPLY=$(mktemp) && trap 'rm -f "$HEADERS" "$REPLY"' EXIT
+
 echo "== gateway =="
 curl -s "$BASE/healthz"; echo
 
-echo "== POST /v1/messages (stream, ZCode-shaped) =="
-BODY=$(cat <<JSON
+# send <style> <path> <body>: shows the status and what the gateway changed; fails unless 200.
+send() {
+  echo "== POST $2 ($1) =="
+  curl -sS -D "$HEADERS" -N -H "x-api-key: $KEY" -H "Authorization: Bearer $KEY" \
+    -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" "$BASE$2" -d "$3" > "$REPLY"
+  grep -i -E "^HTTP|x-crousty" "$HEADERS"
+  if ! grep -q "^HTTP/[0-9.]* 200" "$HEADERS"; then
+    echo "FAIL: upstream rejected the request:"; cat "$REPLY"; exit 1
+  fi
+}
+
+# Single quotes: an unquoted assignment would lose the JSON's double quotes (bash quote removal).
+WEATHER='[{"type":"function","function":{"name":"get_weather","description":"Current weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]'
+
+send "stream, ZCode-shaped" /v1/messages "$(cat <<JSON
 {"model":"$MODEL","max_tokens":256,"stream":true,
  "tool_choice":{"type":"auto"},"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},
  "system":[{"type":"text","text":"You are a terse coding agent.","cache_control":{"type":"ephemeral"}}],
@@ -26,15 +42,7 @@ BODY=$(cat <<JSON
            "input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
  "messages":[{"role":"user","content":"Use get_weather for Paris, then answer in one line."}]}
 JSON
-)
-HEADERS=$(mktemp) && REPLY=$(mktemp) && trap 'rm -f "$HEADERS" "$REPLY"' EXIT
-curl -sS -D "$HEADERS" -N -H "x-api-key: $KEY" -H "anthropic-version: 2023-06-01" \
-  -H "Content-Type: application/json" "$BASE/v1/messages" -d "$BODY" > "$REPLY"
-grep -i -E "^HTTP|x-crousty" "$HEADERS"
-
-if ! grep -q "^HTTP/[0-9.]* 200" "$HEADERS"; then
-  echo "FAIL: upstream rejected the request:"; cat "$REPLY"; exit 1
-fi
+)"
 python3 - "$REPLY" <<'PY'
 import json, sys
 
@@ -63,5 +71,63 @@ for block in blocks.values():
         print("text:", block["text"].strip()[:200])
     else:
         print(f"{block['type']}: {len(block.get('thinking', ''))} chars")
+print("SMOKE OK")
+PY
+
+send "stream, OpenAI-shaped" /v1/chat/completions "$(cat <<JSON
+{"model":"$MODEL","stream":true,"max_tokens":256,"tool_choice":"auto","thinking_budget":1024,
+ "messages":[{"role":"system","content":"You are a terse coding agent."},
+             {"role":"user","content":"Use get_weather for Paris, then answer in one line."}],
+ "tools":$WEATHER}
+JSON
+)"
+python3 - "$REPLY" <<'PY'
+import json, sys
+
+chunks = [json.loads(line[5:]) for line in open(sys.argv[1])
+          if line.startswith("data:") and "[DONE]" not in line]
+errors = [chunk["error"] for chunk in chunks if chunk.get("error")]
+if errors:
+    print("FAIL: stream error:", errors[0]); sys.exit(1)
+text, calls = "", []
+for chunk in chunks:
+    for choice in chunk.get("choices", []):
+        delta = choice.get("delta", {})
+        text += delta.get("content") or ""
+        calls += [call["function"]["name"] for call in delta.get("tool_calls", []) if call["function"].get("name")]
+if not text.strip() and not calls:
+    print("FAIL: empty reply"); sys.exit(1)
+for call in dict.fromkeys(calls):
+    print(f"tool_call {call}")
+print("text:", text.strip()[:200])
+print("SMOKE OK")
+PY
+
+send "stream, Codex-shaped" /v1/responses "$(cat <<JSON
+{"model":"$MODEL","stream":true,"store":false,"max_output_tokens":256,
+ "instructions":"You are a terse coding agent.",
+ "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Use get_weather for Paris, then answer in one line."}]}],
+ "tools":[{"type":"function","name":"get_weather","description":"Current weather for a city.",
+           "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"strict":false}],
+ "tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"medium","summary":"auto"}}
+JSON
+)"
+python3 - "$REPLY" <<'PY'
+import json, sys
+
+events = [json.loads(line[5:]) for line in open(sys.argv[1]) if line.startswith("data:")]
+failed = [event for event in events if event.get("type") in ("error", "response.failed")]
+if failed:
+    print("FAIL: stream error:", json.dumps(failed[0])[:400]); sys.exit(1)
+if not any(event.get("type") == "response.completed" for event in events):
+    print("FAIL: stream ended without response.completed:", [event.get("type") for event in events]); sys.exit(1)
+text = "".join(event.get("delta", "") for event in events if event["type"] == "response.output_text.delta")
+calls = [event["item"]["name"] for event in events
+         if event["type"] == "response.output_item.done" and event["item"].get("type") == "function_call"]
+if not text.strip() and not calls:
+    print("FAIL: empty reply"); sys.exit(1)
+for call in calls:
+    print(f"function_call {call}")
+print("text:", text.strip()[:200])
 print("SMOKE OK")
 PY

@@ -57,6 +57,29 @@ def test_drop_fields_turns_a_budgetless_enabled_thinking_adaptive():
     assert body["thinking"] == {"type": "adaptive"}
 
 
+def test_chat_wire_strips_the_live_probed_rejections():
+    body = {"thinking_budget": 2048, "tool_choice": "auto", "reasoning_effort": "high"}
+
+    assert sanitize.sanitize_chat_request(body) == ["thinking_budget", "tool_choice"]
+    assert body == {"reasoning_effort": "high"}
+
+
+def test_openai_fields_are_dropped_under_their_own_names():
+    """No Anthropic alias on the OpenAI wires: `stop` and `thinking_budget` are real fields there."""
+    body = {"thinking_budget": 2048, "stop": ["END"], "reasoning": {"effort": "high"}}
+
+    assert sanitize.drop_openai_fields(body, ["thinking_budget", "stop", "reasoning.effort"]) == [
+        "thinking_budget", "stop", "reasoning.effort"]
+    assert body == {}
+
+
+def test_responses_wire_strips_tool_choice_and_parallel_tool_calls():
+    body = {"tool_choice": "auto", "parallel_tool_calls": False, "reasoning": {"effort": "medium"}}
+
+    assert sanitize.sanitize_responses_request(body) == ["tool_choice", "parallel_tool_calls"]
+    assert body == {"reasoning": {"effort": "medium"}}
+
+
 def acceptable_turn() -> dict:
     """A ZCode turn that only differs from the real one by what it already lacks: tool_choice."""
     body = zcode_turn()

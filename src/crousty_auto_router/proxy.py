@@ -1,10 +1,12 @@
-"""FastAPI gateway: fixes requests for router models, forwards them to Alibaba, streams back."""
+"""FastAPI gateway: fixes requests for router models on three API styles (Anthropic Messages,
+OpenAI Chat Completions, OpenAI Responses), forwards them to Alibaba, streams back."""
 from __future__ import annotations
 
 import json
 import logging
 import time
 from contextlib import asynccontextmanager
+from typing import AsyncIterator, Callable, NamedTuple
 
 import httpx
 from fastapi import FastAPI, Request
@@ -20,6 +22,24 @@ _DROPPED_HEADERS = ("host", "content-length", "connection", "keep-alive", "trans
                     "te", "upgrade", "accept-encoding")
 _FORWARDED = ("request-id", "retry-after")
 _FORWARDED_PREFIXES = ("x-", "anthropic-")
+
+
+class Wire(NamedTuple):
+    """One API style end to end: what to strip up front, and how to heal what Alibaba still rejects."""
+    name: str
+    sanitize: Callable[[dict], list[str]]
+    drop: Callable[[dict, list[str]], list[str]]
+    stream_failures: bool = False  # Responses: a bad request fails the 200 stream, not the status
+
+
+MESSAGES = Wire("messages", sanitize.sanitize_router_request, sanitize.drop_fields)
+CHAT = Wire("chat", sanitize.sanitize_chat_request, sanitize.drop_openai_fields)
+RESPONSES = Wire("responses", sanitize.sanitize_responses_request, sanitize.drop_openai_fields,
+                 stream_failures=True)
+# Path suffix -> the wire it speaks and its Alibaba endpoint.
+_ROUTES = (("messages", MESSAGES, lambda settings: settings.messages_url),
+           ("chat/completions", CHAT, lambda settings: settings.chat_url),
+           ("responses", RESPONSES, lambda settings: settings.responses_url))
 
 
 def new_upstream() -> httpx.AsyncClient:
@@ -64,34 +84,38 @@ def _json_object(body: bytes) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-async def _finish(resp: httpx.Response, headers: dict[str, str]) -> Response:
+async def _finish(resp: httpx.Response, headers: dict[str, str], wire: str = "messages",
+                  prefix: bytes = b"", rest: AsyncIterator[bytes] | None = None) -> Response:
     """Hand Alibaba's reply to the harness: byte-identical, or a readable error.
 
     Transport failures (peer drops mid-request, protocol garbage) come back as
-    502 + Anthropic error objects; a raw exception would reach the harness as an
-    opaque plain-text 500, the silent failure this gateway exists to remove.
+    502 + error objects in the harness's own API style; a raw exception would
+    reach the harness as an opaque plain-text 500, the silent failure this
+    gateway exists to remove. `prefix`/`rest` forward bytes an inspection step
+    already consumed from the stream, so forwarding stays byte-identical.
     """
     if resp.status_code >= 400:
         try:
             content = await resp.aread()
         except httpx.HTTPError as exc:
-            return JSONResponse(errors.unreachable_body(exc), status_code=502, headers=headers)
+            return JSONResponse(errors.unreachable_body(exc, wire), status_code=502, headers=headers)
         finally:
             await resp.aclose()
-        return JSONResponse(errors.error_body(resp.status_code, content),
+        return JSONResponse(errors.error_body(resp.status_code, content, wire),
                             status_code=resp.status_code, headers=headers)
     media_type = resp.headers.get("content-type")
 
     if "text/event-stream" in (media_type or ""):
         async def stream():
             try:
-                async for chunk in resp.aiter_bytes():
+                if prefix:
+                    yield prefix
+                async for chunk in (rest if rest is not None else resp.aiter_bytes()):
                     yield chunk
             except httpx.HTTPError as exc:
                 # The stream started (status 200 is gone), so report inside the protocol:
-                # Anthropic clients read this error frame instead of seeing a silent cut.
-                frame = json.dumps(errors.unreachable_body(exc), separators=(",", ":"))
-                yield f"event: error\ndata: {frame}\n\n".encode()
+                # the client reads this error frame instead of seeing a silent cut.
+                yield errors.stream_error_frame(exc, wire)
             finally:
                 await resp.aclose()
 
@@ -100,15 +124,15 @@ async def _finish(resp: httpx.Response, headers: dict[str, str]) -> Response:
     try:
         content = await resp.aread()
     except httpx.HTTPError as exc:
-        return JSONResponse(errors.unreachable_body(exc), status_code=502, headers=headers)
+        return JSONResponse(errors.unreachable_body(exc, wire), status_code=502, headers=headers)
     finally:
         await resp.aclose()
     return Response(content, status_code=resp.status_code, media_type=media_type, headers=headers)
 
 
-async def _messages(upstream: httpx.AsyncClient, settings: Settings, url: str,
-                    headers: dict[str, str], body: bytes) -> Response:
-    """POST /v1/messages: sanitize router-model requests, heal what Alibaba still rejects."""
+async def _exchange(upstream: httpx.AsyncClient, wire: Wire, url: str, headers: dict[str, str],
+                    body: bytes, settings: Settings) -> Response:
+    """POST to an Alibaba API endpoint: sanitize router-model requests, heal what it still rejects."""
     payload = _json_object(body)
     started = time.monotonic()
     adjusted: list[str] = []
@@ -116,7 +140,7 @@ async def _messages(upstream: httpx.AsyncClient, settings: Settings, url: str,
     attempts = 0
     dirty = False
     if payload is not None and str(payload.get("model", "")) in settings.router_models:
-        adjusted = sanitize.sanitize_router_request(payload)
+        adjusted = wire.sanitize(payload)
         dirty = bool(adjusted)
     while True:
         content = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() if dirty else body
@@ -124,31 +148,69 @@ async def _messages(upstream: httpx.AsyncClient, settings: Settings, url: str,
             resp = await upstream.send(upstream.build_request("POST", url, headers=headers,
                                                               content=content), stream=True)
         except httpx.HTTPError as exc:
-            log.info("POST messages -> unreachable in %.1fs adjusted=%s healed=%s: %s",
-                     time.monotonic() - started, adjusted, healed, exc)
-            return JSONResponse(errors.unreachable_body(exc), status_code=502,
+            log.info("POST %s -> unreachable in %.1fs adjusted=%s healed=%s: %s",
+                     wire.name, time.monotonic() - started, adjusted, healed, exc)
+            return JSONResponse(errors.unreachable_body(exc, wire.name), status_code=502,
                                 headers=_marked({}, adjusted, healed))
+        if wire.stream_failures and resp.status_code == 200 and payload is not None \
+                and attempts < MAX_HEALS and "text/event-stream" in (resp.headers.get("content-type") or ""):
+            # On this wire Alibaba answers a rejected request with a `response.failed`
+            # frame inside the 200 stream. Reading the first event costs nothing (it is
+            # the frame the upstream sent first) and, unlike a 400 status, it is the only
+            # place a rejection can be seen; nothing has reached the client yet, so
+            # dropping the named fields and retrying stays safe.
+            prefix, fields, rest = await _peek_failed_start(resp)
+            if fields:
+                removed = wire.drop(payload, fields)
+                if removed:
+                    await resp.aclose()
+                    healed += removed
+                    attempts += 1
+                    dirty = True
+                    continue
+            return await _finish(resp, _marked(_response_headers(resp), adjusted, healed),
+                                 wire.name, prefix, rest)
         if resp.status_code != 400 or payload is None or attempts >= MAX_HEALS:
             break
         # Nothing was generated, so retrying without the rejected field is safe.
         try:
             rejected = await resp.aread()
         except httpx.HTTPError as exc:
-            return JSONResponse(errors.unreachable_body(exc), status_code=502,
+            return JSONResponse(errors.unreachable_body(exc, wire.name), status_code=502,
                                 headers=_marked({}, adjusted, healed))
         finally:
             await resp.aclose()
         message, _ = errors.details(errors.parse_failure(rejected))
-        removed = sanitize.drop_fields(payload, errors.offending_fields(message))
+        removed = wire.drop(payload, errors.offending_fields(message))
         if not removed:
-            return JSONResponse(errors.error_body(400, rejected), status_code=400,
+            return JSONResponse(errors.error_body(400, rejected, wire.name), status_code=400,
                                 headers=_marked(_response_headers(resp), adjusted, healed))
         healed += removed
         attempts += 1
         dirty = True
-    log.info("POST messages -> %s in %.1fs adjusted=%s healed=%s",
-             resp.status_code, time.monotonic() - started, adjusted, healed)
-    return await _finish(resp, _marked(_response_headers(resp), adjusted, healed))
+    log.info("POST %s -> %s in %.1fs adjusted=%s healed=%s",
+             wire.name, resp.status_code, time.monotonic() - started, adjusted, healed)
+    return await _finish(resp, _marked(_response_headers(resp), adjusted, healed), wire.name)
+
+
+async def _peek_failed_start(resp: httpx.Response) -> tuple[bytes, list[str], AsyncIterator[bytes]]:
+    """The first SSE event of a 200 stream: (bytes to forward, rejected fields, rest of the stream).
+
+    An empty `fields` list means the event is not a rejection — the bytes are forwarded
+    unchanged. Only the Responses wire takes this path. SSE frames end in `\n\n` or `\r\n\r\n`;
+    both framings are detected, so a CRLF-framed stream is never buffered whole.
+    """
+    buffer = b""
+    iterator = resp.aiter_bytes()
+    async for chunk in iterator:
+        buffer += chunk
+        bounds = [(i, sep) for sep in (b"\n\n", b"\r\n\r\n") if (i := buffer.find(sep)) != -1]
+        if bounds:
+            index, sep = min(bounds)
+            head = buffer[:index]
+            fields = errors.stream_failure_fields(head + sep)
+            return head + sep + buffer[index + len(sep):], fields, iterator
+    return buffer, [], iterator  # a body with no complete first event: forward what arrived
 
 
 def _marked(headers: dict[str, str], adjusted: list[str], healed: list[str]) -> dict[str, str]:
@@ -174,9 +236,11 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
     app = FastAPI(title="crousty-auto-router", lifespan=lifespan)
 
     def _info() -> dict:
-        return {"baseUrl": f"http://{settings.display_host}:{settings.port}",
-                "apiFormat": "anthropic-messages",
-                "models": sorted(settings.router_models), "upstream": settings.base_url,
+        root = f"http://{settings.display_host}:{settings.port}"
+        return {"baseUrl": root,
+                "endpoints": [root + path for path in ("/v1/messages", "/v1/chat/completions", "/v1/responses")],
+                "models": sorted(settings.router_models),
+                "upstream": {"anthropic": settings.base_url, "openai": settings.openai_base_url},
                 "apiKey": "set on the gateway" if settings.api_key else "forwarded from the harness"}
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
@@ -190,9 +254,12 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
                 for model in sorted(settings.router_models)]})
         headers = _client_headers(request, settings)
         query = f"?{request.url.query}" if request.url.query else ""
-        if request.method == "POST" and request.url.path.rstrip("/").endswith("/messages"):
-            return await _messages(upstream, settings, settings.messages_url + query,
-                                   headers, await request.body())
+        tail = request.url.path.rstrip("/")
+        if request.method == "POST":
+            for suffix, wire, endpoint in _ROUTES:
+                if tail.endswith("/" + suffix):
+                    return await _exchange(upstream, wire, endpoint(settings) + query, headers,
+                                           await request.body(), settings)
         started = time.monotonic()
         url = _upstream_url(settings, path, request.url.query)
         try:

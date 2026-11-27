@@ -1,5 +1,7 @@
 import json
 
+import httpx
+
 from crousty_auto_router import errors
 
 TOOL_CHOICE = "auto does not support parameter(s): tool_choice; please remove them from your request"
@@ -49,3 +51,30 @@ def test_offending_fields_ignores_a_prose_tail():
     """The field names are what get removed, so the pattern must not swallow the sentence."""
     assert errors.offending_fields(
         "auto does not support parameter(s): tool_choice please remove them") == ["tool_choice"]
+
+
+# --- OpenAI wires (Chat Completions, Responses) ------------------------------------------
+
+def test_openai_wires_get_an_openai_error_object():
+    flat = json.dumps({"request_id": "r4", "message": "nope"}).encode()
+    assert errors.error_body(400, flat, "chat") == {"error": {
+        "message": "nope (request_id: r4)", "type": "invalid_request_error", "param": None,
+        "code": "invalid_request_error"}}
+    unreachable = errors.unreachable_body(httpx.ConnectError("refused"), "responses")["error"]
+    assert unreachable["type"] == "api_error" and unreachable["message"].endswith("refused")
+
+
+def test_request_id_is_also_read_from_an_openai_error_object():
+    body = json.dumps({"error": {"message": "nope", "id": "req-5"}}).encode()
+    assert errors.error_body(500, body, "messages") == {
+        "type": "error", "error": {"type": "api_error", "message": "nope (request_id: req-5)"}}
+
+
+def test_stream_error_frame_in_each_protocol():
+    refused = httpx.ConnectError("refused")
+    assert errors.stream_error_frame(refused, "chat").startswith(
+        b'data: {"error":{"message":"cannot reach the Alibaba endpoint: refused"')
+    assert errors.stream_error_frame(refused, "responses").startswith(
+        b'event: error\ndata: {"type":"error","code":"api_error","message":')
+    assert errors.stream_error_frame(refused, "messages").startswith(
+        b'event: error\ndata: {"type":"error","error":{"type":"api_error"')

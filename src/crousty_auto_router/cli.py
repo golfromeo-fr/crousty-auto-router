@@ -23,7 +23,9 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per request is enough (the gateway's)
     # The URL alone on its own line, so it can be copied into a harness without edits.
     print(f"http://{settings.display_host}:{settings.port}", flush=True)
-    print(f"Anthropic Messages endpoint (models: {', '.join(sorted(settings.router_models))}).", flush=True)
+    print(f"Anthropic Messages (/v1/messages), OpenAI Chat Completions (/v1/chat/completions) and "
+          f"OpenAI Responses (/v1/responses) endpoints; models: {', '.join(sorted(settings.router_models))}.",
+          flush=True)
     uvicorn.run(build_app(settings), host=settings.host, port=settings.port, access_log=False)
 
 

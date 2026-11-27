@@ -62,6 +62,10 @@ def alibaba() -> Alibaba:
 
 
 def gateway(alibaba: Alibaba, **overrides) -> TestClient:
-    """A harness talking to the gateway, which talks to the scripted Alibaba."""
+    """A harness talking to the gateway, which talks to the scripted Alibaba.
+
+    Server exceptions are not re-raised: under uvicorn they are a plain-text 500,
+    and a test must see that body, like the harness would.
+    """
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(alibaba))
-    return TestClient(build_app(Settings(**overrides), upstream))
+    return TestClient(build_app(Settings(**overrides), upstream), raise_server_exceptions=False)

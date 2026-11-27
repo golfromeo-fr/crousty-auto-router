@@ -1,9 +1,18 @@
 # crousty-auto-router
 
 Local gateway for Alibaba Cloud Model Studio's `auto` model. Point a harness (ZCode, Claude
-Code, Qwen Code...) at it and `auto` behaves like any other model. Stack and layout follow
-[crispy-copilot-gateway](https://github.com/golfromeo-fr/crispy-copilot-gateway): Python,
+Code, Qwen Code, Codex, Cline...) at it and `auto` behaves like any other model. Stack and
+layout follow [crispy-copilot-gateway](https://github.com/golfromeo-fr/crispy-copilot-gateway): Python,
 FastAPI, httpx.
+
+The gateway speaks the three API styles such tools use. Each request goes to Alibaba's matching
+endpoint and the reply comes back in the same style:
+
+| On the gateway | At Alibaba | Spoken by |
+| --- | --- | --- |
+| `POST /v1/messages` | `/apps/anthropic/v1/messages` | ZCode, Claude Code, Qwen Code |
+| `POST /v1/chat/completions` | `/compatible-mode/v1/chat/completions` | Cline, OpenCode, anything built on an OpenAI SDK |
+| `POST /v1/responses` | `/compatible-mode/v1/responses` | Codex: Responses is the only wire it speaks |
 
 ## Why `auto` fails in ZCode
 
@@ -11,28 +20,37 @@ FastAPI, httpx.
 presume one fixed model. ZCode sends `tool_choice` on every chat turn, Alibaba answers 400,
 and because that 400 is an SSE frame instead of JSON, ZCode shows an empty reply.
 
-Probed against `token-plan.ap-southeast-1.maas.aliyuncs.com` (November 2026):
+Probed against `token-plan.ap-southeast-1.maas.aliyuncs.com` (November 2026, through the
+gateway; `./smoke.sh` replays all of it):
 
 | Parameter | On `auto` |
 | --- | --- |
-| `tool_choice` | rejected, in every form (`auto`, `any`, `tool`, `none`) - the tools themselves work |
-| `thinking.budget_tokens` | rejected; `thinking: {"type": "adaptive"}` is accepted |
+| `tool_choice` | rejected, in every form, on **all three wires** - the tools themselves work |
+| `thinking.budget_tokens` / `thinking_budget` | rejected on their respective wires; `thinking: {"type": "adaptive"}` is accepted |
+| `parallel_tool_calls` | rejected on the Responses wire only |
 | `output_config.effort` | `low`, `medium`, `high`, `xhigh`, `max` only (`adaptive` and `none` are 400s) |
 | `top_p`, `stop_sequences` | rejected |
 | `temperature`, `top_k`, `cache_control`, `metadata`, `context_management` | accepted |
 
+Wire quirks the gateway handles: Alibaba answers a rejected request with an SSE-framed 400 on
+the Anthropic wire, a JSON 400 on the Chat Completions wire, and — on the Responses wire — a
+`response.failed` frame inside a 200 stream, which the gateway reads and heals before any byte
+reaches the client.
+
 ## What the gateway does
 
-1. **Sanitizes router-model requests**: removes the parameters above (`auto` by default).
-   Everything else is kept, including `thinking: adaptive` and the effort level.
-2. **Heals unknown rejections**: if Alibaba still answers "auto does not support
-   parameter(s): X", X is removed and the request is retried (at most 3 times). This covers
-   parameters a harness starts sending later.
-3. **Makes errors readable**: upstream failures are re-sent as standard Anthropic error
-   objects, so the harness shows Alibaba's message and `request_id` instead of an empty reply.
-   An unreachable upstream (gateway starting before the network is up, Alibaba outage, DNS) is a
-   502 `api_error` too, never a bare exception. If the stream breaks after it started, the
-   failure is delivered as an SSE `error` event.
+1. **Sanitizes router-model requests** (`auto` by default), on whichever style they arrive:
+   the parameters Alibaba rejects there (see the table above). Everything else is kept,
+   including `thinking: adaptive` and the effort level.
+2. **Heals unknown rejections**: if Alibaba still names a parameter it will not take, that
+   field is removed and the request is retried (at most 3 times) — on a 400 on any wire, and
+   inside a `response.failed` stream frame on the Responses wire. This covers parameters a
+   harness starts sending later.
+3. **Makes errors readable**: upstream failures are re-sent as error objects of the client's
+   own API style, so the harness shows Alibaba's message and `request_id` instead of an empty
+   reply. An unreachable upstream (gateway starting before the network is up, Alibaba outage, DNS) is a
+   502 too, never a bare exception. If the stream breaks after it started, the failure is
+   delivered inside the stream, in the style the client parses.
 
 Successful replies are forwarded byte-identical, streams included. Other models
 (`qwen3.8-max`...) pass through untouched, so one provider can serve the whole Alibaba list.
@@ -43,7 +61,7 @@ gateway changed.
 
 ```bash
 ./start.sh          # first run creates .venv; serves http://127.0.0.1:8813
-./smoke.sh          # with the gateway running: sends a real `auto` request through it
+./smoke.sh          # with the gateway running: sends a real `auto` request on each of the three styles
 ```
 
 Configuration is optional. Copy `.env.example` to `.env` to change anything:
@@ -52,6 +70,7 @@ Configuration is optional. Copy `.env.example` to `.env` to change anything:
 | --- | --- | --- |
 | `CROUSTY_API_KEY` | empty | Alibaba key (`sk-sp-...`). Empty = forward the key the harness sends. |
 | `CROUSTY_BASE_URL` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic` | Anthropic-compatible endpoint. |
+| `CROUSTY_OPENAI_BASE_URL` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | OpenAI-compatible endpoint (Chat Completions and Responses). |
 | `CROUSTY_ROUTER_MODELS` | `auto` | Comma-separated models to sanitize. |
 | `CROUSTY_HOST`, `CROUSTY_PORT` | `127.0.0.1`, `8813` | |
 
@@ -76,6 +95,40 @@ Either way the base URL may be `http://127.0.0.1:8813` or `http://127.0.0.1:8813
 appends `/v1/messages` itself, and the gateway accepts both shapes. `http://127.0.0.1:8813/healthz`
 shows what the gateway is set to (without secrets).
 
+## Connect an OpenAI-compatible tool
+
+Same idea with the base URL `http://127.0.0.1:8813/v1` (tools append `/chat/completions`
+themselves), the Alibaba key as the API key, and `auto` as the model. What Alibaba rejects for
+`auto` on this wire is removed the same way, and errors come back as OpenAI-style error
+objects. `GET /v1/models` lists the router models.
+
+## Connect Codex
+
+Codex CLI speaks only the OpenAI Responses API now (its `wire_api` accepts the single value
+`responses`), and Alibaba serves that API natively at `/compatible-mode/v1/responses`, so the
+gateway forwards Codex requests the same way. In `~/.codex/config.toml`:
+
+```toml
+model_provider = "crousty"
+model = "auto"
+
+[model_providers.crousty]
+name = "crousty (Alibaba auto)"
+base_url = "http://127.0.0.1:8813/v1"
+env_key = "CROUSTY_CODEX_KEY"
+```
+
+with `export CROUSTY_CODEX_KEY=sk-sp-...` in the shell that launches Codex. `base_url` works with
+or without the `/v1` — Codex requests `<base>/responses`, and the gateway routes any path ending
+in `/responses`. `tool_choice` and `parallel_tool_calls` are stripped up front (both are
+live-probed rejections on this wire); anything else Alibaba names is healed. `./smoke.sh`'s
+Codex-shaped request passed live against `auto` (November 2026). Two Codex behaviours worth
+knowing (from its current source): it may first probe Responses-over-WebSocket, which the
+gateway does not proxy — the failed upgrade makes it fall back to plain HTTP streaming; and some
+versions probe the catalog-shaped `GET /models?client_version=...` that this gateway does not
+serve (its `/v1/models` answers the public list shape), which is why naming `model = "auto"`
+explicitly matters.
+
 ## Verified
 
 Live against the user's Alibaba Token Plan, November 2026:
@@ -89,6 +142,16 @@ Live against the user's Alibaba Token Plan, November 2026:
 - Error shapes: wrong key -> 401 `authentication_error`, unknown model -> 400
   `invalid_request_error`, both carrying Alibaba's `request_id`.
 
+The two OpenAI styles (`/v1/chat/completions`, `/v1/responses`), November 2026:
+
+- Live against Alibaba, through the gateway: real `auto` completions on both — `tool_call` on
+  Chat Completions (with `thinking_budget` and `tool_choice` stripped up front) and
+  `function_call` on Responses (with `tool_choice` and `parallel_tool_calls` stripped up front).
+  `./smoke.sh` passes on all three styles. Not yet run: a real Codex client end to end.
+- Unauthenticated round trips land on the right Alibaba endpoints, 401s come back as OpenAI-style
+  error objects carrying the request id, and an unreachable upstream is a JSON 502 instead of a
+  plain-text 500, on both wires.
+
 ## Testing
 
 ```bash
@@ -98,7 +161,8 @@ Live against the user's Alibaba Token Plan, November 2026:
 
 The suite covers the sanitizer (what gets removed, what is kept), the error reader (SSE
 framed 400, plain JSON, Anthropic-shaped bodies) and the gateway itself against a scripted
-Alibaba (request shape, key handling, base URL shapes, healing, byte-identical streaming).
+Alibaba (request shape, key handling, base URL shapes, healing, byte-identical streaming) on
+all three API styles, each answered with its own error objects.
 
 ## Good to know
 

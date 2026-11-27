@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass
 
 DEFAULT_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
+DEFAULT_OPENAI_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 DEFAULT_ROUTER_MODELS = ("auto",)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8813
@@ -12,7 +13,8 @@ DEFAULT_PORT = 8813
 
 @dataclass(frozen=True)
 class Settings:
-    base_url: str = DEFAULT_BASE_URL
+    base_url: str = DEFAULT_BASE_URL  # Anthropic-compatible root
+    openai_base_url: str = DEFAULT_OPENAI_BASE_URL  # OpenAI-compatible root: Chat Completions, Responses
     api_key: str = ""  # empty = forward the key the harness sent
     router_models: frozenset[str] = frozenset(DEFAULT_ROUTER_MODELS)
     host: str = DEFAULT_HOST
@@ -29,6 +31,7 @@ class Settings:
             raise SystemExit(f"CROUSTY_PORT is not a number: {raw_port!r}") from None
         return cls(
             base_url=env.get("CROUSTY_BASE_URL", "").strip() or DEFAULT_BASE_URL,
+            openai_base_url=env.get("CROUSTY_OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL,
             api_key=env.get("CROUSTY_API_KEY", "").strip(),
             router_models=frozenset(m.strip() for m in models.split(",") if m.strip())
             or frozenset(DEFAULT_ROUTER_MODELS),
@@ -41,6 +44,21 @@ class Settings:
         """A ZCode-style root and an .../v1 root both end at /v1/messages."""
         root = self.base_url.rstrip("/")
         return root + ("/messages" if root.endswith("/v1") else "/v1/messages")
+
+    @property
+    def openai_root(self) -> str:
+        """A bare host, an .../v1 root and even a full endpoint URL all end at .../v1."""
+        root = self.openai_base_url.rstrip("/")
+        root = root.removesuffix("/chat/completions").removesuffix("/responses")
+        return root if root.endswith("/v1") else root + "/v1"
+
+    @property
+    def chat_url(self) -> str:
+        return self.openai_root + "/chat/completions"
+
+    @property
+    def responses_url(self) -> str:
+        return self.openai_root + "/responses"
 
     @property
     def display_host(self) -> str:
