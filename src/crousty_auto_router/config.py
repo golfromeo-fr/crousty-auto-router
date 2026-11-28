@@ -19,6 +19,7 @@ class Settings:
     router_models: frozenset[str] = frozenset(DEFAULT_ROUTER_MODELS)
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
+    idle_exit: float = 0.0  # minutes without a request before a graceful shutdown (0 = never)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -29,6 +30,11 @@ class Settings:
             port = int(raw_port)
         except ValueError:
             raise SystemExit(f"CROUSTY_PORT is not a number: {raw_port!r}") from None
+        raw_idle = env.get("CROUSTY_IDLE_EXIT", "").strip()
+        try:
+            idle_exit = float(raw_idle) if raw_idle else 0.0
+        except ValueError:
+            raise SystemExit(f"CROUSTY_IDLE_EXIT is not a number: {raw_idle!r}") from None
         return cls(
             base_url=env.get("CROUSTY_BASE_URL", "").strip() or DEFAULT_BASE_URL,
             openai_base_url=env.get("CROUSTY_OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL,
@@ -37,6 +43,7 @@ class Settings:
             or frozenset(DEFAULT_ROUTER_MODELS),
             host=env.get("CROUSTY_HOST", "").strip() or DEFAULT_HOST,
             port=port,
+            idle_exit=idle_exit,
         )
 
     @property

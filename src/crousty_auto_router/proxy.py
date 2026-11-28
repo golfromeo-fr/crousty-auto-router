@@ -24,6 +24,16 @@ _FORWARDED = ("request-id", "retry-after")
 _FORWARDED_PREFIXES = ("x-", "anthropic-")
 
 
+def gateway_version() -> str:
+    """The installed gateway version (importlib metadata), for /healthz; 0.0.0 when run from source."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        return version("crousty-auto-router")
+    except PackageNotFoundError:
+        return "0.0.0"
+
+
 class Wire(NamedTuple):
     """One API style end to end: what to strip up front, and how to heal what Alibaba still rejects."""
     name: str
@@ -222,10 +232,21 @@ def _marked(headers: dict[str, str], adjusted: list[str], healed: list[str]) -> 
     return headers
 
 
+def _tally(counters: dict, resp: Response) -> None:
+    """Count a forwarded request and what the gateway changed, read back from
+    the x-crousty-* headers the response already carries."""
+    counters["requests"] += 1
+    for header, key in (("x-crousty-adjusted", "adjusted"), ("x-crousty-healed", "healed")):
+        marked = resp.headers.get(header)
+        if marked:
+            counters[key] += marked.count(",") + 1
+
+
 def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     owns_client = upstream is None
     upstream = upstream or new_upstream()
+    counters = {"requests": 0, "adjusted": 0, "healed": 0}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -241,7 +262,9 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
                 "endpoints": [root + path for path in ("/v1/messages", "/v1/chat/completions", "/v1/responses")],
                 "models": sorted(settings.router_models),
                 "upstream": {"anthropic": settings.base_url, "openai": settings.openai_base_url},
-                "apiKey": "set on the gateway" if settings.api_key else "forwarded from the harness"}
+                "apiKey": "set on the gateway" if settings.api_key else "forwarded from the harness",
+                "version": gateway_version(),
+                "counters": dict(counters)}
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def relay(request: Request, path: str) -> Response:
@@ -258,8 +281,11 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
         if request.method == "POST":
             for suffix, wire, endpoint in _ROUTES:
                 if tail.endswith("/" + suffix):
-                    return await _exchange(upstream, wire, endpoint(settings) + query, headers,
+                    resp = await _exchange(upstream, wire, endpoint(settings) + query, headers,
                                            await request.body(), settings)
+                    _tally(counters, resp)
+                    return resp
+        counters["requests"] += 1
         started = time.monotonic()
         url = _upstream_url(settings, path, request.url.query)
         try:

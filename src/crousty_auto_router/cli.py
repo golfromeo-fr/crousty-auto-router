@@ -12,8 +12,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="crousty", description="Local gateway for Alibaba's `auto` router model.")
     parser.add_argument("--host", help="bind address (default: CROUSTY_HOST or 127.0.0.1)")
     parser.add_argument("--port", type=int, help="port (default: CROUSTY_PORT or 8813)")
+    parser.add_argument("--idle-exit", type=float, metavar="MINUTES",
+                        help="minutes without any request before a graceful shutdown "
+                             "(0 = never; default: CROUSTY_IDLE_EXIT or 0)")
     args = parser.parse_args()
-    overrides = {name: value for name, value in (("host", args.host), ("port", args.port)) if value is not None}
+    overrides = {name: value for name, value in (("host", args.host), ("port", args.port),
+                                                 ("idle_exit", args.idle_exit)) if value is not None}
     settings = dataclasses.replace(Settings.from_env(), **overrides)
 
     import uvicorn
@@ -26,7 +30,13 @@ def main() -> None:
     print(f"Anthropic Messages (/v1/messages), OpenAI Chat Completions (/v1/chat/completions) and "
           f"OpenAI Responses (/v1/responses) endpoints; models: {', '.join(sorted(settings.router_models))}.",
           flush=True)
-    uvicorn.run(build_app(settings), host=settings.host, port=settings.port, access_log=False)
+    app = build_app(settings)
+    server = uvicorn.Server(uvicorn.Config(app, host=settings.host, port=settings.port, access_log=False))
+    if settings.idle_exit > 0:
+        from .idle import arm_idle_exit
+
+        arm_idle_exit(server, settings.idle_exit * 60.0, app)
+    server.run()
 
 
 if __name__ == "__main__":

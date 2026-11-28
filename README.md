@@ -73,6 +73,7 @@ Configuration is optional. Copy `.env.example` to `.env` to change anything:
 | `CROUSTY_OPENAI_BASE_URL` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | OpenAI-compatible endpoint (Chat Completions and Responses). |
 | `CROUSTY_ROUTER_MODELS` | `auto` | Comma-separated models to sanitize. |
 | `CROUSTY_HOST`, `CROUSTY_PORT` | `127.0.0.1`, `8813` | |
+| `CROUSTY_IDLE_EXIT` | `0` | Minutes without a request before the gateway shuts down gracefully (`0` = never). `--idle-exit` overrides. |
 
 ## Connect ZCode
 
@@ -93,7 +94,12 @@ then point ZCode at the gateway with any placeholder key.
 
 Either way the base URL may be `http://127.0.0.1:8813` or `http://127.0.0.1:8813/v1`: ZCode
 appends `/v1/messages` itself, and the gateway accepts both shapes. `http://127.0.0.1:8813/healthz`
-shows what the gateway is set to (without secrets).
+shows what the gateway is set to, its version and request counters (without secrets).
+
+For an extension that spawns the gateway itself, start it with `--idle-exit 15` (or
+`CROUSTY_IDLE_EXIT=15`): the harness's `/healthz` polls count as activity and keep it alive,
+and once the harness is gone the gateway shuts down gracefully on its own — in-flight
+requests finish first.
 
 ## Connect an OpenAI-compatible tool
 
