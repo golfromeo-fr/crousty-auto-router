@@ -1,5 +1,6 @@
 """The OpenAI-compatible inbounds (Chat Completions, Responses) end to end, against the scripted Alibaba."""
 import json
+import logging
 
 import httpx
 import pytest
@@ -156,6 +157,83 @@ def test_stream_failed_heal_works_with_crlf_framing(alibaba):
     assert resp.text == "".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n"
                                 for frame in RESPONSES_FRAMES)
     assert "speed" not in sent(alibaba, 1)
+
+
+# --- first-event inspection (2026-12-01 review fixes) ----------------------------------
+
+def test_upstream_cut_during_the_first_event_is_a_readable_502(alibaba):
+    """Nothing has reached the client while the first event is read, so the failure is still a
+    status with an error object, never the plain-text 500 of an unguarded read."""
+    async def cut_body():
+        yield b'event: response.failed\ndata: {"type":"response.fai'
+        raise httpx.ReadError("peer closed connection")
+
+    alibaba.handler = lambda request: httpx.Response(200, content=cut_body(),
+                                                      headers={"content-type": "text/event-stream"})
+    with gateway(alibaba) as client:
+        resp = client.post("/v1/responses", json=RESPONSES_TURN)
+
+    assert resp.status_code == 502
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.json() == openai_error("cannot reach the Alibaba endpoint: peer closed connection", "api_error")
+    assert resp.headers["x-crousty-adjusted"] == "tool_choice,parallel_tool_calls"
+
+
+def test_stream_healing_stops_after_three_retries_and_forwards_the_last_stream(alibaba):
+    """After three heals the next failed stream is forwarded exactly as it came: nothing an earlier
+    attempt had read may be prepended to it, or replace it."""
+    def failed(field):
+        return {"type": "response.failed", "response": {
+            "id": "resp_x", "status": "failed", "output": [],
+            "error": {"code": "InvalidParameter",
+                      "message": f"auto does not support parameter(s): {field}; "
+                                 f"please remove them from your request"}}}
+
+    frames = [failed(field) for field in "abcd"]
+    alibaba.script += [stream_response(frame, *RESPONSES_FRAMES) for frame in frames]
+    with gateway(alibaba) as client:
+        resp = client.post("/v1/responses", json=RESPONSES_TURN | dict.fromkeys("abcd", 1))
+
+    assert resp.status_code == 200
+    assert len(alibaba.requests) == 4
+    assert resp.headers["x-crousty-healed"] == "a,b,c"
+    assert resp.text == "".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n"
+                                for frame in [frames[3], *RESPONSES_FRAMES])
+
+
+def test_a_responses_stream_is_logged_like_the_other_wires(alibaba, caplog):
+    """Every forwarded request leaves a line in the gateway log, on this wire too."""
+    alibaba.script.append(stream_response(*RESPONSES_FRAMES))
+    with caplog.at_level(logging.INFO, logger="crousty"):
+        with gateway(alibaba) as client:
+            client.post("/v1/responses", json=RESPONSES_TURN)
+
+    assert "POST responses -> 200" in caplog.text
+
+
+def test_non_stream_replies_are_forwarded_on_the_openai_wires(alibaba):
+    """The JSON (non-SSE) branch of _finish, which a streaming-only smoke never sees."""
+    chat_reply = {"id": "chatcmpl-1", "object": "chat.completion", "model": "auto",
+                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "blue"},
+                               "finish_reason": "stop"}]}
+    alibaba.script += [httpx.Response(200, json=chat_reply)]
+    with gateway(alibaba) as client:
+        resp = client.post("/v1/chat/completions", json=CHAT_TURN | {"stream": False})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.json() == chat_reply
+    assert resp.headers["x-crousty-adjusted"] == "thinking_budget,tool_choice"
+
+    responses_reply = {"id": "resp_1", "object": "response", "status": "completed",
+                       "output": [{"type": "message", "role": "assistant",
+                                   "content": [{"type": "output_text", "text": "blue"}]}]}
+    alibaba.script.append(httpx.Response(200, json=responses_reply))
+    with gateway(alibaba) as client:
+        resp = client.post("/v1/responses", json=RESPONSES_TURN | {"stream": False})
+
+    assert resp.status_code == 200
+    assert resp.json() == responses_reply
 
 
 def test_chat_rejection_is_healed_on_the_openai_wire(alibaba):

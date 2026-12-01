@@ -276,3 +276,37 @@ def test_heal_budget_counts_attempts_not_fields(alibaba):
     assert len(alibaba.requests) == 3  # fields would have stopped it at 2
     assert resp.headers["x-crousty-healed"] == "aa,bb,cc,dd"
     assert not any(field in sent(alibaba, 2) for field in ("aa", "bb", "cc", "dd"))
+
+
+# --- repeated headers, unreadable base URL, healthz shapes (2026-12-01 review fixes) ------
+
+def test_a_header_sent_on_several_lines_is_joined(alibaba):
+    """HTTP combines repeated field lines; keeping only the last would drop the first betas."""
+    alibaba.script.append(stream_response(*REPLY))
+    with gateway(alibaba) as client:
+        client.post("/v1/messages", json=ZCODE_TURN,
+                    headers=[("anthropic-beta", "first-1"), ("anthropic-beta", "second-2")])
+
+    assert alibaba.requests[0].headers.get_list("anthropic-beta") == ["first-1, second-2"]
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_a_base_url_that_does_not_parse_is_a_readable_502(alibaba, path):
+    """httpx.InvalidURL is not an HTTPError: ungated, it would reach the harness as a plain-text 500."""
+    with gateway(alibaba, base_url="https://example.test:port/apps/anthropic") as client:
+        resp = client.post(path, json=ZCODE_TURN)
+
+    assert resp.status_code == 502
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.json()["error"]["type"] == "api_error"
+
+
+@pytest.mark.parametrize("path", ["/healthz/", "/v1/healthz"])
+def test_healthz_is_answered_under_every_shape(alibaba, path):
+    """A trailing slash, or a harness whose base URL carries /v1: never forwarded, never counted."""
+    with gateway(alibaba) as client:
+        info = client.get(path).json()
+
+    assert info["baseUrl"] == "http://127.0.0.1:8813"
+    assert info["counters"]["requests"] == 0
+    assert alibaba.requests == []

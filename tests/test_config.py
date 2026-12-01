@@ -38,10 +38,21 @@ def test_environment_overrides(clean_env, monkeypatch):
     assert settings.idle_exit == 0.5
 
 
-def test_messages_url_accepts_both_root_shapes():
-    root = config.Settings(base_url="https://example.test/apps/anthropic/")
-    versioned = config.Settings(base_url="https://example.test/apps/anthropic/v1")
-    assert root.messages_url == versioned.messages_url == "https://example.test/apps/anthropic/v1/messages"
+def test_messages_url_accepts_every_root_shape():
+    root = "https://example.test/apps/anthropic"
+    for base in (root, root + "/", root + "/v1", root + "/v1/messages"):
+        assert config.Settings(base_url=base).messages_url == root + "/v1/messages"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("CROUSTY_BASE_URL", "example.test/apps/anthropic"),  # no scheme
+    ("CROUSTY_BASE_URL", "https://example.test:port/apps/anthropic"),
+    ("CROUSTY_OPENAI_BASE_URL", "http://[::1"),
+])
+def test_a_base_url_httpx_cannot_send_to_fails_with_a_clear_message(clean_env, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit, match=f"{name} must be an absolute http"):
+        config.Settings.from_env()
 
 
 def test_openai_urls_accept_every_root_shape():

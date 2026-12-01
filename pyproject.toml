@@ -1,6 +1,6 @@
 [project]
 name = "crousty-auto-router"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local gateway that lets any harness (ZCode, ...) use Alibaba Model Studio's `auto` router model"
 readme = "README.md"
 license = "MIT"

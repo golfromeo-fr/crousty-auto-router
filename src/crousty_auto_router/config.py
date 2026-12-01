@@ -3,12 +3,23 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
 DEFAULT_OPENAI_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
 DEFAULT_ROUTER_MODELS = ("auto",)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8813
+
+
+def _is_http_url(value: str) -> bool:
+    """An absolute http(s) URL with a host: a shape httpx can send a request to."""
+    try:
+        parts = urlsplit(value)
+        parts.port  # a port that is not a number raises ValueError here
+    except ValueError:  # that, or "Invalid IPv6 URL"
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 @dataclass(frozen=True)
@@ -35,9 +46,14 @@ class Settings:
             idle_exit = float(raw_idle) if raw_idle else 0.0
         except ValueError:
             raise SystemExit(f"CROUSTY_IDLE_EXIT is not a number: {raw_idle!r}") from None
+        base_url = env.get("CROUSTY_BASE_URL", "").strip() or DEFAULT_BASE_URL
+        openai_base_url = env.get("CROUSTY_OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL
+        for name, value in (("CROUSTY_BASE_URL", base_url), ("CROUSTY_OPENAI_BASE_URL", openai_base_url)):
+            if not _is_http_url(value):
+                raise SystemExit(f"{name} must be an absolute http(s) URL: {value!r}")
         return cls(
-            base_url=env.get("CROUSTY_BASE_URL", "").strip() or DEFAULT_BASE_URL,
-            openai_base_url=env.get("CROUSTY_OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE_URL,
+            base_url=base_url,
+            openai_base_url=openai_base_url,
             api_key=env.get("CROUSTY_API_KEY", "").strip(),
             router_models=frozenset(m.strip() for m in models.split(",") if m.strip())
             or frozenset(DEFAULT_ROUTER_MODELS),
@@ -48,8 +64,8 @@ class Settings:
 
     @property
     def messages_url(self) -> str:
-        """A ZCode-style root and an .../v1 root both end at /v1/messages."""
-        root = self.base_url.rstrip("/")
+        """A ZCode-style root, an .../v1 root and even the full endpoint URL all end at /v1/messages."""
+        root = self.base_url.rstrip("/").removesuffix("/messages")
         return root + ("/messages" if root.endswith("/v1") else "/v1/messages")
 
     @property

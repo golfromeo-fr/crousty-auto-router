@@ -12,26 +12,18 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from . import errors, sanitize
+from . import __version__, errors, sanitize
 from .config import Settings
 
 log = logging.getLogger("crousty")
 
 MAX_HEALS = 3  # extra attempts after Alibaba names a field the gateway did not know about
+# Transport failures, plus httpx.InvalidURL (not an HTTPError) from a base URL that does not parse.
+_UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL)
 _DROPPED_HEADERS = ("host", "content-length", "connection", "keep-alive", "transfer-encoding",
                     "te", "upgrade", "accept-encoding")
 _FORWARDED = ("request-id", "retry-after")
 _FORWARDED_PREFIXES = ("x-", "anthropic-")
-
-
-def gateway_version() -> str:
-    """The installed gateway version (importlib metadata), for /healthz; 0.0.0 when run from source."""
-    try:
-        from importlib.metadata import PackageNotFoundError, version
-
-        return version("crousty-auto-router")
-    except PackageNotFoundError:
-        return "0.0.0"
 
 
 class Wire(NamedTuple):
@@ -58,8 +50,17 @@ def new_upstream() -> httpx.AsyncClient:
 
 
 def _client_headers(request: Request, settings: Settings) -> dict[str, str]:
-    """What the harness sent (anthropic-version, betas, user agent...), minus transport headers."""
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in _DROPPED_HEADERS}
+    """What the harness sent (anthropic-version, betas, user agent...), minus transport headers.
+
+    A header sent on several lines is joined into one comma-separated value, as HTTP
+    combines field lines, instead of keeping only the last.
+    """
+    headers: dict[str, str] = {}
+    for name, value in request.headers.items():
+        name = name.lower()
+        if name in _DROPPED_HEADERS:
+            continue
+        headers[name] = f"{headers[name]}, {value}" if name in headers else value
     if settings.api_key:  # otherwise the harness's own key is forwarded untouched
         headers["x-api-key"] = settings.api_key
         headers["authorization"] = f"Bearer {settings.api_key}"
@@ -149,6 +150,7 @@ async def _exchange(upstream: httpx.AsyncClient, wire: Wire, url: str, headers: 
     healed: list[str] = []
     attempts = 0
     dirty = False
+    prefix, rest = b"", None  # what the first-event inspection consumed from a stream, and its remainder
     if payload is not None and str(payload.get("model", "")) in settings.router_models:
         adjusted = wire.sanitize(payload)
         dirty = bool(adjusted)
@@ -157,7 +159,7 @@ async def _exchange(upstream: httpx.AsyncClient, wire: Wire, url: str, headers: 
         try:
             resp = await upstream.send(upstream.build_request("POST", url, headers=headers,
                                                               content=content), stream=True)
-        except httpx.HTTPError as exc:
+        except _UNREACHABLE as exc:
             log.info("POST %s -> unreachable in %.1fs adjusted=%s healed=%s: %s",
                      wire.name, time.monotonic() - started, adjusted, healed, exc)
             return JSONResponse(errors.unreachable_body(exc, wire.name), status_code=502,
@@ -169,7 +171,14 @@ async def _exchange(upstream: httpx.AsyncClient, wire: Wire, url: str, headers: 
             # the frame the upstream sent first) and, unlike a 400 status, it is the only
             # place a rejection can be seen; nothing has reached the client yet, so
             # dropping the named fields and retrying stays safe.
-            prefix, fields, rest = await _peek_failed_start(resp)
+            try:
+                first, fields, remainder = await _peek_failed_start(resp)
+            except httpx.HTTPError as exc:
+                # Nothing has reached the client yet, so this is still a status, like an
+                # unreachable upstream: never the plain-text 500 of an unguarded read.
+                await resp.aclose()
+                return JSONResponse(errors.unreachable_body(exc, wire.name), status_code=502,
+                                    headers=_marked({}, adjusted, healed))
             if fields:
                 removed = wire.drop(payload, fields)
                 if removed:
@@ -178,8 +187,8 @@ async def _exchange(upstream: httpx.AsyncClient, wire: Wire, url: str, headers: 
                     attempts += 1
                     dirty = True
                     continue
-            return await _finish(resp, _marked(_response_headers(resp), adjusted, healed),
-                                 wire.name, prefix, rest)
+            prefix, rest = first, remainder
+            break
         if resp.status_code != 400 or payload is None or attempts >= MAX_HEALS:
             break
         # Nothing was generated, so retrying without the rejected field is safe.
@@ -200,7 +209,7 @@ async def _exchange(upstream: httpx.AsyncClient, wire: Wire, url: str, headers: 
         dirty = True
     log.info("POST %s -> %s in %.1fs adjusted=%s healed=%s",
              wire.name, resp.status_code, time.monotonic() - started, adjusted, healed)
-    return await _finish(resp, _marked(_response_headers(resp), adjusted, healed), wire.name)
+    return await _finish(resp, _marked(_response_headers(resp), adjusted, healed), wire.name, prefix, rest)
 
 
 async def _peek_failed_start(resp: httpx.Response) -> tuple[bytes, list[str], AsyncIterator[bytes]]:
@@ -263,13 +272,13 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
                 "models": sorted(settings.router_models),
                 "upstream": {"anthropic": settings.base_url, "openai": settings.openai_base_url},
                 "apiKey": "set on the gateway" if settings.api_key else "forwarded from the harness",
-                "version": gateway_version(),
+                "version": __version__,
                 "counters": dict(counters)}
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def relay(request: Request, path: str) -> Response:
-        if request.method == "GET" and path in ("", "healthz"):
-            return _info()
+        if request.method == "GET" and path.rstrip("/") in ("", "healthz", "v1/healthz"):
+            return _info()  # under /v1 too, for a harness whose base URL carries it
         if request.method == "GET" and path.rstrip("/").endswith("/models"):
             # Alibaba has no model list; answer with what this gateway routes.
             return JSONResponse({"object": "list", "data": [
@@ -287,12 +296,12 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
                     return resp
         counters["requests"] += 1
         started = time.monotonic()
-        url = _upstream_url(settings, path, request.url.query)
         try:
+            url = _upstream_url(settings, path, request.url.query)
             resp = await upstream.send(upstream.build_request(request.method, url, headers=headers,
                                                               content=await request.body() or None),
                                        stream=True)
-        except httpx.HTTPError as exc:
+        except _UNREACHABLE as exc:
             log.info("%s %s -> unreachable in %.1fs: %s",
                      request.method, path, time.monotonic() - started, exc)
             return JSONResponse(errors.unreachable_body(exc), status_code=502)

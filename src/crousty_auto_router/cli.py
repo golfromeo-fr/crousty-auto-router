@@ -13,8 +13,8 @@ def main() -> None:
     parser.add_argument("--host", help="bind address (default: CROUSTY_HOST or 127.0.0.1)")
     parser.add_argument("--port", type=int, help="port (default: CROUSTY_PORT or 8813)")
     parser.add_argument("--idle-exit", type=float, metavar="MINUTES",
-                        help="minutes without any request before a graceful shutdown "
-                             "(0 = never; default: CROUSTY_IDLE_EXIT or 0)")
+                        help="minutes without any request arriving or still being served before a "
+                             "graceful shutdown (0 = never; default: CROUSTY_IDLE_EXIT or 0)")
     args = parser.parse_args()
     overrides = {name: value for name, value in (("host", args.host), ("port", args.port),
                                                  ("idle_exit", args.idle_exit)) if value is not None}

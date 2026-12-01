@@ -41,7 +41,9 @@ reaches the client.
 
 1. **Sanitizes router-model requests** (`auto` by default), on whichever style they arrive:
    the parameters Alibaba rejects there (see the table above). Everything else is kept,
-   including `thinking: adaptive` and the effort level.
+   including `thinking: adaptive` and the effort level. One rewrite instead of a removal:
+   a `thinking.type` outside `adaptive`/`enabled`/`disabled` becomes `adaptive` (or
+   `disabled` for `none`/`off`), because an emptied `thinking` object is rejected as well.
 2. **Heals unknown rejections**: if Alibaba still names a parameter it will not take, that
    field is removed and the request is retried (at most 3 times) — on a 400 on any wire, and
    inside a `response.failed` stream frame on the Responses wire. This covers parameters a
@@ -53,7 +55,8 @@ reaches the client.
    delivered inside the stream, in the style the client parses.
 
 Successful replies are forwarded byte-identical, streams included. Other models
-(`qwen3.8-max`...) pass through untouched, so one provider can serve the whole Alibaba list.
+(`qwen3.8-max`...) are never sanitized up front, so one provider can serve the whole Alibaba
+list; healing still applies to them when Alibaba names a field.
 The response carries `x-crousty-adjusted` and `x-crousty-healed` headers naming what the
 gateway changed.
 
@@ -64,7 +67,11 @@ gateway changed.
 ./smoke.sh          # with the gateway running: sends a real `auto` request on each of the three styles
 ```
 
-Configuration is optional. Copy `.env.example` to `.env` to change anything:
+`./smoke.sh` reads `.env`. When the key stays in the harness (option A below), export it first,
+`CROUSTY_API_KEY=sk-sp-... ./smoke.sh`; when the gateway holds the key, it needs none.
+
+Configuration is optional. Copy `.env.example` to `.env` to change anything (`.env` is read by
+`./start.sh` and `./smoke.sh`; a directly launched `crousty` takes only its environment):
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -73,7 +80,7 @@ Configuration is optional. Copy `.env.example` to `.env` to change anything:
 | `CROUSTY_OPENAI_BASE_URL` | `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1` | OpenAI-compatible endpoint (Chat Completions and Responses). |
 | `CROUSTY_ROUTER_MODELS` | `auto` | Comma-separated models to sanitize. |
 | `CROUSTY_HOST`, `CROUSTY_PORT` | `127.0.0.1`, `8813` | |
-| `CROUSTY_IDLE_EXIT` | `0` | Minutes without a request before the gateway shuts down gracefully (`0` = never). `--idle-exit` overrides. |
+| `CROUSTY_IDLE_EXIT` | `0` | Minutes without any request arriving or still streaming before the gateway shuts down gracefully (`0` = never). `--idle-exit` overrides. |
 
 ## Connect ZCode
 
@@ -98,8 +105,8 @@ shows what the gateway is set to, its version and request counters (without secr
 
 For an extension that spawns the gateway itself, start it with `--idle-exit 15` (or
 `CROUSTY_IDLE_EXIT=15`): the harness's `/healthz` polls count as activity and keep it alive,
-and once the harness is gone the gateway shuts down gracefully on its own — in-flight
-requests finish first.
+and so does a request that is still streaming; once the harness is gone the gateway shuts down
+gracefully on its own — in-flight requests finish first.
 
 ## Connect an OpenAI-compatible tool
 
@@ -153,10 +160,15 @@ The two OpenAI styles (`/v1/chat/completions`, `/v1/responses`), November 2026:
 - Live against Alibaba, through the gateway: real `auto` completions on both — `tool_call` on
   Chat Completions (with `thinking_budget` and `tool_choice` stripped up front) and
   `function_call` on Responses (with `tool_choice` and `parallel_tool_calls` stripped up front).
-  `./smoke.sh` passes on all three styles. Not yet run: a real Codex client end to end.
+  `./smoke.sh` passes on all three styles. A real Codex client has not been run, and is not
+  needed: ZCode speaks the same Responses wire (API format `openai-responses`).
 - Unauthenticated round trips land on the right Alibaba endpoints, 401s come back as OpenAI-style
   error objects carrying the request id, and an unreachable upstream is a JSON 502 instead of a
   plain-text 500, on both wires.
+
+The review fixes, December 2026, re-verified live after them: all three streaming styles plus a
+non-streaming Chat Completions reply (`./smoke.sh` now sends one), the counters tallying, and
+`/healthz` (also `/healthz/`, `/v1/healthz`) answered by the gateway itself.
 
 ## Testing
 

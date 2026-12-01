@@ -4,21 +4,27 @@
 # Sends a real request on each of the three API styles the gateway speaks, carrying
 # what `auto` rejects (tool_choice, a thinking budget), and expects a streamed reply.
 # The x-crousty-adjusted / x-crousty-healed lines it prints name what the gateway changed.
-# The key only matters when the gateway forwards the harness key (no CROUSTY_API_KEY
-# in .env); then export it: CROUSTY_API_KEY=sk-sp-... ./smoke.sh
+# The key only matters when the gateway forwards the harness key (read from /healthz, as .env may
+# not hold it); then export it: CROUSTY_API_KEY=sk-sp-... ./smoke.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 
 BASE=${CROUSTY_SMOKE_BASE:-http://127.0.0.1:8813}
 [ -f .env ] && set -a && . ./.env && set +a
 MODEL=${1:-auto}
-[ -n "${CROUSTY_API_KEY:-}" ] || { echo "set CROUSTY_API_KEY (in .env or the environment) when the gateway forwards the harness key"; exit 1; }
-KEY=$CROUSTY_API_KEY
 
 HEADERS=$(mktemp) && REPLY=$(mktemp) && trap 'rm -f "$HEADERS" "$REPLY"' EXIT
 
 echo "== gateway =="
-curl -s "$BASE/healthz"; echo
+HEALTH=$(curl -s -m 5 "$BASE/healthz") || { echo "no gateway at $BASE (start it with ./start.sh)"; exit 1; }
+echo "$HEALTH"
+# The key only matters when the gateway forwards the harness's. When it holds its own, /healthz says
+# so and whatever is sent here is replaced on the way to Alibaba.
+GATEWAY_KEY=$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["apiKey"])')
+if [ -z "${CROUSTY_API_KEY:-}" ] && [ "$GATEWAY_KEY" != "set on the gateway" ]; then
+  echo "set CROUSTY_API_KEY (in .env or the environment): this gateway forwards the harness key"; exit 1
+fi
+KEY=${CROUSTY_API_KEY:-smoke-placeholder}
 
 # send <style> <path> <body>: shows the status and what the gateway changed; fails unless 200.
 send() {
@@ -100,6 +106,28 @@ if not text.strip() and not calls:
 for call in dict.fromkeys(calls):
     print(f"tool_call {call}")
 print("text:", text.strip()[:200])
+print("SMOKE OK")
+PY
+
+send "non-stream, OpenAI-shaped" /v1/chat/completions "$(cat <<JSON
+{"model":"$MODEL","stream":false,"max_tokens":64,"tool_choice":"auto","thinking_budget":1024,
+ "messages":[{"role":"user","content":"Answer with one word: the sky on a clear day is what color?"}],
+ "tools":$WEATHER}
+JSON
+)"
+python3 - "$REPLY" <<'PY'
+import json, sys
+
+reply = json.load(open(sys.argv[1]))
+if "error" in reply:
+    print("FAIL: error object:", reply["error"]); sys.exit(1)
+choices = reply.get("choices") or []
+if not choices:
+    print("FAIL: no choices in:", json.dumps(reply)[:200]); sys.exit(1)
+message = choices[0].get("message", {})
+for call in dict.fromkeys(c["function"]["name"] for c in message.get("tool_calls", [])):
+    print(f"tool_call {call}")
+print("text:", (message.get("content") or "").strip()[:200])
 print("SMOKE OK")
 PY
 
