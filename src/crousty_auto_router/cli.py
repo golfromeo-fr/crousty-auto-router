@@ -4,8 +4,26 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import logging
+import signal
 
 from .config import Settings
+
+
+def log_stop_signals(server) -> None:
+    """Log a signal-driven stop (Ctrl+C, kill, a harness tearing its children down)
+    before uvicorn handles it.
+
+    The idle timer logs its own reason ("idle-exit"); without this, every other
+    shutdown looks identical in the log and the cause cannot be told apart.
+    """
+    handle_exit = server.handle_exit
+
+    def _log_signal(sig, frame):
+        logging.getLogger("crousty").info(
+            "received %s — stopping (external signal, not the idle timer)", signal.Signals(sig).name)
+        handle_exit(sig, frame)
+
+    server.handle_exit = _log_signal
 
 
 def main() -> None:
@@ -36,6 +54,7 @@ def main() -> None:
         from .idle import arm_idle_exit
 
         arm_idle_exit(server, settings.idle_exit * 60.0, app)
+    log_stop_signals(server)  # every shutdown in the log names its cause: idle-exit or a signal
     server.run()
 
 

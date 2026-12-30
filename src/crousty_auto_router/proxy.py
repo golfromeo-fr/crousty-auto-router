@@ -273,6 +273,7 @@ def build_app(settings: Settings | None = None, upstream: httpx.AsyncClient | No
                 "upstream": {"anthropic": settings.base_url, "openai": settings.openai_base_url},
                 "apiKey": "set on the gateway" if settings.api_key else "forwarded from the harness",
                 "version": __version__,
+                "idleExitMin": settings.idle_exit,  # the live timeout: 0 = never stops on its own
                 "counters": dict(counters)}
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])

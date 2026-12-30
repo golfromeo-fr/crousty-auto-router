@@ -4,11 +4,18 @@ Used for harness-spawned gateways (the ZCode wrapper): while the harness runs
 it polls /healthz (chip tick), which keeps the gateway alive; when the harness
 is closed and the user forgot to stop the gateway, the idle timer elapses and
 uvicorn shuts down gracefully (in-flight requests finish first).
+
+Every HTTP request resets the timer, chat turns and /healthz polls alike (and a
+request still streaming holds it off until its last byte). The shutdown it
+causes is logged as "idle-exit", so a stop in the log always names its cause.
 """
 from __future__ import annotations
 
+import logging
 import threading
 import time
+
+log = logging.getLogger("crousty")
 
 
 class _Stamp:
@@ -48,7 +55,10 @@ def arm_idle_exit(server, timeout_s: float, app, check_interval_s: float = 15.0)
     def watch():
         while not server.should_exit:
             time.sleep(check_interval_s)
-            if not state["in_flight"] and time.monotonic() - state["last"] >= timeout_s:
+            idle = time.monotonic() - state["last"]
+            if not state["in_flight"] and idle >= timeout_s:
+                log.info("idle-exit: no request for %.0f s (timeout %.0f s) — shutting down",
+                         idle, timeout_s)
                 server.should_exit = True  # graceful: in-flight requests finish
                 return
 
